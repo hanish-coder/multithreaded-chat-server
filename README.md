@@ -1,43 +1,32 @@
 # Multi-Threaded Chat Server in C++
 
-A real-time chat server built from scratch in C++ using socket programming and multithreading. Supports multiple chat rooms, private messaging, and chat history.
+A real-time chat server built from scratch in C++ using socket programming and multithreading. Supports multiple chat rooms, private messaging, user authentication, and persistent chat history backed by MySQL.
 
 ## Features
+
+- User authentication (register/login) with SHA-256 + per-user salt password hashing
+- Persistent chat history stored in MySQL (survives server restarts)
 - Multiple chat rooms (/join roomname)
 - Private messaging (@username message)
 - Online users list (/users)
-- Chat history (last 10 messages)
 - Join/Leave notifications
 - Concurrent clients using multithreading
 - Thread-safe shared data using mutex synchronization
+- SQL injection protection via prepared statements throughout
 
 ## Technologies Used
+
 - C++ (STL, threads, mutex)
 - POSIX Sockets (TCP)
+- MySQL (via libmysqlclient, prepared statements)
+- OpenSSL (SHA-256 hashing, secure salt generation)
 - pthreads
 
-## How to Run
+## Prerequisites
 
-Prerequisites: Linux / WSL and g++ compiler
+- Linux / WSL
+- g++ compiler (C++17 or later)
+- MySQL server
+- libmysqlclient-dev and libssl-dev
 
-Compile:
-g++ server.cpp -o server -lpthread
-g++ client.cpp -o client -lpthread
-
-Run:
-Terminal 1: ./server
-Terminal 2: ./client
-
-## Commands
-/join roomname  - Join a chat room
-/users          - See online users
-@username msg   - Send private message
-
-## Architecture
-- Each client gets a dedicated thread on connection
-- Mutex locks protect shared client list
-- Broadcast sends messages only to same room members
-- Server stores last 10 messages per room as chat history
-
-## Author
-Hanish Agarwal - https://github.com/hanish-coder
+Install dependencies (Ubuntu/WSL):
