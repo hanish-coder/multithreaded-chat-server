@@ -5,23 +5,20 @@
 #include <mutex>
 #include <string>
 #include <map>
-#include <deque>
+#include <sstream>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
 #include <cstring>
+#include "db.h"
 
 std::vector<int> clients;
 std::map<int, std::string> usernames;
 std::map<int, std::string> user_rooms;
-std::map<std::string, std::deque<std::string>> room_history;
 std::mutex clients_mutex;
 
-// Sirf same room walo ko broadcast karo
 void broadcast_room(std::string message, int sender_fd, std::string room) {
     std::lock_guard<std::mutex> lock(clients_mutex);
-    room_history[room].push_back(message);
-    if (room_history[room].size() > 10) room_history[room].pop_front();
     for (int fd : clients) {
         if (fd != sender_fd && user_rooms[fd] == room) {
             send(fd, message.c_str(), message.size(), 0);
@@ -29,7 +26,6 @@ void broadcast_room(std::string message, int sender_fd, std::string room) {
     }
 }
 
-// Private message
 void private_msg(std::string message, std::string target, int sender_fd) {
     std::lock_guard<std::mutex> lock(clients_mutex);
     for (auto& pair : usernames) {
@@ -42,27 +38,72 @@ void private_msg(std::string message, std::string target, int sender_fd) {
     send(sender_fd, err.c_str(), err.size(), 0);
 }
 
-// Online users list
 std::string get_users_list() {
     std::string list = "\n--- Online Users ---\n";
     for (auto& pair : usernames) {
         std::string room = user_rooms[pair.first];
-        list += "  • " + pair.second + " [" + (room.empty() ? "no room" : room) + "]\n";
+        list += "  - " + pair.second + " [" + (room.empty() ? "no room" : room) + "]\n";
     }
     list += "--------------------\n";
     return list;
 }
 
 void handle_client(int client_fd) {
-    char buffer[1024];
+    MYSQL* conn = connectDB();
+    if (!conn) {
+        std::string err = "[Server]: Internal error, try later.\n";
+        send(client_fd, err.c_str(), err.size(), 0);
+        close(client_fd);
+        return;
+    }
 
-    // Step 1: Username lo
-    std::string ask = "Enter username: ";
-    send(client_fd, ask.c_str(), ask.size(), 0);
-    memset(buffer, 0, sizeof(buffer));
-    recv(client_fd, buffer, sizeof(buffer), 0);
-    std::string username(buffer);
-    username.erase(username.find_last_not_of("\n\r ") + 1);
+    char buffer[1024];
+    std::string username;
+    bool authenticated = false;
+
+    while (!authenticated) {
+        std::string prompt = "Type LOGIN <user> <pass> or REGISTER <user> <pass>: ";
+        send(client_fd, prompt.c_str(), prompt.size(), 0);
+
+        memset(buffer, 0, sizeof(buffer));
+        int bytes = recv(client_fd, buffer, sizeof(buffer), 0);
+        if (bytes <= 0) {
+            mysql_close(conn);
+            close(client_fd);
+            return;
+        }
+
+        std::string input(buffer);
+        input.erase(input.find_last_not_of("\n\r ") + 1);
+
+        std::istringstream iss(input);
+        std::string cmd, user, pass;
+        iss >> cmd >> user >> pass;
+
+        if (cmd == "REGISTER") {
+            if (user.empty() || pass.empty()) {
+                send(client_fd, "[Server]: Usage: REGISTER <user> <pass>\n", 41, 0);
+            } else if (registerUser(conn, user, pass)) {
+                username = user;
+                authenticated = true;
+                send(client_fd, "[Server]: Registered & logged in!\n", 35, 0);
+            } else {
+                send(client_fd, "[Server]: Username taken, try again.\n", 38, 0);
+            }
+        } else if (cmd == "LOGIN") {
+            if (user.empty() || pass.empty()) {
+                send(client_fd, "[Server]: Usage: LOGIN <user> <pass>\n", 38, 0);
+            } else if (loginUser(conn, user, pass)) {
+                username = user;
+                authenticated = true;
+                send(client_fd, "[Server]: Login successful!\n", 29, 0);
+            } else {
+                send(client_fd, "[Server]: Invalid credentials.\n", 32, 0);
+            }
+        } else {
+            send(client_fd, "[Server]: Unknown command. Use LOGIN or REGISTER.\n", 52, 0);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(clients_mutex);
@@ -74,7 +115,6 @@ void handle_client(int client_fd) {
     std::string welcome = "[Server]: Welcome " + username + "! Type /join <roomname> to join a room.\n";
     send(client_fd, welcome.c_str(), welcome.size(), 0);
 
-    // Step 2: Messages handle karo
     while (true) {
         memset(buffer, 0, sizeof(buffer));
         int bytes = recv(client_fd, buffer, sizeof(buffer), 0);
@@ -94,6 +134,7 @@ void handle_client(int client_fd) {
                 usernames.erase(client_fd);
                 user_rooms.erase(client_fd);
             }
+            mysql_close(conn);
             close(client_fd);
             break;
         }
@@ -106,11 +147,9 @@ void handle_client(int client_fd) {
             current_room = user_rooms[client_fd];
         }
 
-        // /join room command
         if (msg.substr(0, 6) == "/join ") {
             std::string new_room = msg.substr(6);
 
-            // Purane room se leave notification
             if (!current_room.empty()) {
                 std::string leave_msg = "[Server]: " + username + " left " + current_room + ".\n";
                 broadcast_room(leave_msg, client_fd, current_room);
@@ -121,15 +160,12 @@ void handle_client(int client_fd) {
                 user_rooms[client_fd] = new_room;
             }
 
-            // Room history bhejo
-            {
-                std::lock_guard<std::mutex> lock(clients_mutex);
-                if (!room_history[new_room].empty()) {
-                    std::string history = "\n--- Last Messages in " + new_room + " ---\n";
-                    for (auto& m : room_history[new_room]) history += m;
-                    history += "--------------------------------\n";
-                    send(client_fd, history.c_str(), history.size(), 0);
-                }
+            auto history = getRoomHistory(conn, new_room);
+            if (!history.empty()) {
+                std::string hist_msg = "\n--- Last Messages in " + new_room + " ---\n";
+                for (auto& m : history) hist_msg += m + "\n";
+                hist_msg += "--------------------------------\n";
+                send(client_fd, hist_msg.c_str(), hist_msg.size(), 0);
             }
 
             std::string joined = "[Server]: You joined " + new_room + "!\n";
@@ -137,7 +173,6 @@ void handle_client(int client_fd) {
             std::string join_msg = "[Server]: " + username + " joined " + new_room + "!\n";
             broadcast_room(join_msg, client_fd, new_room);
         }
-        // /users command
         else if (msg == "/users") {
             std::string list;
             {
@@ -146,9 +181,8 @@ void handle_client(int client_fd) {
             }
             send(client_fd, list.c_str(), list.size(), 0);
         }
-        // @username private message
-        else if (msg[0] == '@') {
-            int space = msg.find(' ');
+        else if (!msg.empty() && msg[0] == '@') {
+            size_t space = msg.find(' ');
             if (space != std::string::npos) {
                 std::string target = msg.substr(1, space - 1);
                 std::string pm = "[PM from " + username + "]: " + msg.substr(space + 1) + "\n";
@@ -157,7 +191,6 @@ void handle_client(int client_fd) {
                 send(client_fd, confirm.c_str(), confirm.size(), 0);
             }
         }
-        // Normal message — room mein broadcast
         else {
             if (current_room.empty()) {
                 std::string err = "[Server]: Pehle /join <roomname> se room join karo!\n";
@@ -166,6 +199,7 @@ void handle_client(int client_fd) {
                 std::string message = username + ": " + msg + "\n";
                 std::cout << message;
                 broadcast_room(message, client_fd, current_room);
+                saveMessage(conn, current_room, username, msg);
             }
         }
     }
